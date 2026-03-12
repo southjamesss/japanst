@@ -1,12 +1,19 @@
 import { useEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { deleteStoredAsset, loadStoredAssets, saveStoredFiles } from './lib/assetStorage'
+import API_URL, { APP_NAME, resolveUploadUrl } from './lib/api'
+import { deleteFileAttachment, getFileAttachments, uploadFileAttachment } from './lib/fileAttachmentsApi'
 
 const STORAGE_KEY = 'japanst-auth-session'
 const MOCK_CREDENTIALS = {
   username: '01',
   password: '01',
 }
+const UPLOAD_CONTEXT = {
+  module: 'media-vault',
+  ref_id: 1,
+  uploaded_by: 1,
+}
+const ACCEPTED_FILE_TYPES = 'image/*,video/*,.pdf,.zip'
 
 function readSession() {
   return localStorage.getItem(STORAGE_KEY) === 'authenticated'
@@ -65,16 +72,16 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`
 }
 
-function getAssetKind(file) {
-  if (file.type.startsWith('video/')) {
+function getAssetKind(mime = '') {
+  if (mime.startsWith('video/')) {
     return 'video'
   }
 
-  if (file.type.startsWith('image/')) {
+  if (mime.startsWith('image/')) {
     return 'image'
   }
 
-  if (file.type === 'application/pdf') {
+  if (mime === 'application/pdf') {
     return 'pdf'
   }
 
@@ -97,26 +104,71 @@ function getAssetLabel(asset) {
   return 'FILE'
 }
 
-function createAssetFromRecord(record) {
+function normalizeAssetRecord(record) {
+  const mime = record.file_type || 'application/octet-stream'
+  const size = Number(record.file_size) || 0
+
   return {
-    ...record,
-    kind: record.kind ?? getAssetKind(record.blob),
-    sizeLabel: formatBytes(record.size),
-    url: URL.createObjectURL(record.blob),
+    id: record.id,
+    module: record.module,
+    refId: record.ref_id,
+    uploadedBy: record.uploaded_by,
+    createdAt: record.created_at,
+    name: record.file_name || 'untitled-file',
+    mime,
+    size,
+    kind: getAssetKind(mime),
+    sizeLabel: formatBytes(size),
+    url: resolveUploadUrl(record.file_path || ''),
   }
 }
 
-function revokeAssetUrls(assetList) {
-  assetList.forEach((asset) => {
-    URL.revokeObjectURL(asset.url)
-  })
+function getErrorMessage(error, fallbackMessage) {
+  if (!(error instanceof Error)) {
+    return fallbackMessage
+  }
+
+  if (error.message === 'Failed to fetch') {
+    return `${fallbackMessage} ตรวจสอบ API server และ VITE_API_URL`
+  }
+
+  return `${fallbackMessage} (${error.message})`
 }
 
-function downloadAsset(asset) {
-  const anchor = document.createElement('a')
-  anchor.href = asset.url
-  anchor.download = asset.name
-  anchor.click()
+function createUploadPayload(file) {
+  const formData = new FormData()
+
+  formData.append('module', UPLOAD_CONTEXT.module)
+  formData.append('ref_id', String(UPLOAD_CONTEXT.ref_id))
+  formData.append('uploaded_by', String(UPLOAD_CONTEXT.uploaded_by))
+  formData.append('file_name', file.name)
+  formData.append('file', file)
+
+  return formData
+}
+
+async function downloadAsset(asset) {
+  try {
+    const response = await fetch(asset.url)
+
+    if (!response.ok) {
+      throw new Error(`Download failed with status ${response.status}`)
+    }
+
+    const blob = await response.blob()
+    const objectUrl = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+
+    anchor.href = objectUrl
+    anchor.download = asset.name
+    anchor.click()
+
+    setTimeout(() => {
+      URL.revokeObjectURL(objectUrl)
+    }, 0)
+  } catch {
+    window.open(asset.url, '_blank', 'noopener,noreferrer')
+  }
 }
 
 function NavPills({ activePath, onNavigate }) {
@@ -168,7 +220,7 @@ function Shell({ action, activePath, children, onNavigate }) {
 
         <header className="relative z-10 grid gap-4 lg:grid-cols-[1fr_auto_1fr] lg:items-center">
           <div className="justify-self-start text-3xl font-black uppercase tracking-tight text-white sm:text-4xl">
-            JAPAN SYSTEM
+            {APP_NAME}
           </div>
           <NavPills activePath={activePath} onNavigate={onNavigate} />
           <div className="justify-self-start lg:justify-self-end">{action}</div>
@@ -309,57 +361,53 @@ function HomePage({ onLogout, onNavigate }) {
   const [isPersisting, setIsPersisting] = useState(false)
   const [storageError, setStorageError] = useState('')
   const inputRef = useRef(null)
-  const assetsRef = useRef([])
+  const isMountedRef = useRef(false)
 
-  useEffect(() => {
-    assetsRef.current = assets
-  }, [assets])
-
-  useEffect(() => {
-    let isMounted = true
-
-    async function hydrateAssets() {
+  async function refreshAssets(showLoader = false) {
+    if (showLoader) {
       setIsLibraryReady(false)
-      setStorageError('')
-
-      try {
-        const storedAssets = await loadStoredAssets()
-
-        if (!isMounted) {
-          return
-        }
-
-        const hydratedAssets = storedAssets.map(createAssetFromRecord)
-
-        setAssets((currentAssets) => {
-          revokeAssetUrls(currentAssets)
-          return hydratedAssets
-        })
-        setPreviewId((currentPreviewId) => {
-          if (hydratedAssets.some((asset) => asset.id === currentPreviewId)) {
-            return currentPreviewId
-          }
-
-          return hydratedAssets[0]?.id ?? null
-        })
-      } catch {
-        if (!isMounted) {
-          return
-        }
-
-        setStorageError('ไม่สามารถโหลดไฟล์ที่บันทึกไว้ใน browser ได้')
-      } finally {
-        if (isMounted) {
-          setIsLibraryReady(true)
-        }
-      }
     }
 
-    hydrateAssets()
+    try {
+      const response = await getFileAttachments({
+        module: UPLOAD_CONTEXT.module,
+        ref_id: UPLOAD_CONTEXT.ref_id,
+      })
+
+      if (!isMountedRef.current) {
+        return
+      }
+
+      const nextAssets = (response.data || []).map(normalizeAssetRecord)
+
+      setAssets(nextAssets)
+      setPreviewId((currentPreviewId) => {
+        if (nextAssets.some((asset) => asset.id === currentPreviewId)) {
+          return currentPreviewId
+        }
+
+        return nextAssets[0]?.id ?? null
+      })
+      setStorageError('')
+    } catch (error) {
+      if (!isMountedRef.current) {
+        return
+      }
+
+      setStorageError(getErrorMessage(error, 'ไม่สามารถโหลดไฟล์จาก API ได้'))
+    } finally {
+      if (isMountedRef.current) {
+        setIsLibraryReady(true)
+      }
+    }
+  }
+
+  useEffect(() => {
+    isMountedRef.current = true
+    refreshAssets(true)
 
     return () => {
-      isMounted = false
-      revokeAssetUrls(assetsRef.current)
+      isMountedRef.current = false
     }
   }, [])
 
@@ -374,13 +422,28 @@ function HomePage({ onLogout, onNavigate }) {
     setStorageError('')
 
     try {
-      const storedAssets = await saveStoredFiles(files)
-      const nextAssets = storedAssets.map(createAssetFromRecord)
+      const results = await Promise.allSettled(
+        files.map((file) => uploadFileAttachment(createUploadPayload(file))),
+      )
+      const failedUploads = results.filter((result) => result.status === 'rejected')
 
-      setAssets((currentAssets) => [...nextAssets, ...currentAssets])
-      setPreviewId((currentPreviewId) => currentPreviewId ?? nextAssets[0].id)
-    } catch {
-      setStorageError('ไม่สามารถบันทึกไฟล์ลง browser storage ได้')
+      await refreshAssets()
+
+      if (failedUploads.length) {
+        const firstFailure = failedUploads[0].reason
+        const failureMessage =
+          firstFailure instanceof Error ? firstFailure.message : 'Unknown upload error'
+
+        if (failedUploads.length === files.length) {
+          setStorageError(getErrorMessage(new Error(failureMessage), 'อัปโหลดไฟล์ไม่สำเร็จ'))
+        } else {
+          setStorageError(
+            `อัปโหลดสำเร็จ ${files.length - failedUploads.length}/${files.length} ไฟล์ (${failureMessage})`,
+          )
+        }
+      }
+    } catch (error) {
+      setStorageError(getErrorMessage(error, 'ไม่สามารถอัปโหลดไฟล์ไปที่ API ได้'))
     } finally {
       setIsPersisting(false)
     }
@@ -398,32 +461,16 @@ function HomePage({ onLogout, onNavigate }) {
   }
 
   async function handleRemoveAsset(assetId) {
+    setIsPersisting(true)
     setStorageError('')
 
     try {
-      await deleteStoredAsset(assetId)
-
-      setAssets((currentAssets) => {
-        const removedAsset = currentAssets.find((asset) => asset.id === assetId)
-
-        if (removedAsset) {
-          URL.revokeObjectURL(removedAsset.url)
-        }
-
-        const nextAssets = currentAssets.filter((asset) => asset.id !== assetId)
-
-        setPreviewId((currentPreviewId) => {
-          if (currentPreviewId !== assetId) {
-            return currentPreviewId
-          }
-
-          return nextAssets[0]?.id ?? null
-        })
-
-        return nextAssets
-      })
-    } catch {
-      setStorageError('ไม่สามารถลบไฟล์จาก browser storage ได้')
+      await deleteFileAttachment(assetId)
+      await refreshAssets()
+    } catch (error) {
+      setStorageError(getErrorMessage(error, 'ไม่สามารถลบไฟล์จาก API ได้'))
+    } finally {
+      setIsPersisting(false)
     }
   }
 
@@ -457,7 +504,7 @@ function HomePage({ onLogout, onNavigate }) {
             </h1>
 
             <p className="mt-7 max-w-4xl text-lg leading-[1.7] text-[#e7ccd0] sm:text-2xl">
-              
+              คลังไฟล์นี้ผูกกับ API จริงแล้ว ไฟล์ถูกเก็บใน server และดึงกลับมา preview หรือดาวน์โหลดได้ข้าม session.
             </p>
           </div>
 
@@ -478,7 +525,7 @@ function HomePage({ onLogout, onNavigate }) {
           <p className="text-sm font-semibold uppercase tracking-[0.55em] text-[#f0c4ca] sm:text-base">DROP ZONE</p>
           <h2 className="mt-7 text-5xl font-black tracking-tight text-white sm:text-6xl">Upload & Deliver</h2>
           <p className="mt-7 max-w-2xl text-xl leading-[1.9] text-[#e7ccd0] sm:text-2xl">
-            ลากไฟล์มาวาง, เลือกไฟล์เพิ่ม หรือเปิดดูและดาวน์โหลดจากคลังด้านล่างได้ทันทีในพื้นที่ทำงานนี้.
+            ลากไฟล์มาวาง, เลือกไฟล์เพิ่ม หรือเปิดดูและดาวน์โหลดจากคลังที่ sync กับ API ได้ทันทีในพื้นที่ทำงานนี้.
           </p>
 
           <div
@@ -502,7 +549,7 @@ function HomePage({ onLogout, onNavigate }) {
             <p className="text-[0.75rem] font-semibold uppercase tracking-[0.5em] text-[#f0c4ca]">DRAG & DROP</p>
             <p className="mt-5 text-2xl font-black text-white sm:text-4xl">ลากไฟล์มาวางในพื้นที่นี้</p>
             <p className="mt-4 text-base leading-8 text-[#e7ccd0] sm:text-lg">
-              รองรับ video, image, pdf และไฟล์ทั่วไป เพื่อเปิดดูตัวอย่างหรือดาวน์โหลดในหน้านี้.
+              รองรับ video, image, pdf และ zip เพื่อส่งขึ้น API และใช้งาน preview หรือดาวน์โหลดต่อได้.
             </p>
 
             <button
@@ -514,6 +561,7 @@ function HomePage({ onLogout, onNavigate }) {
             </button>
 
             <input
+              accept={ACCEPTED_FILE_TYPES}
               className="hidden"
               multiple
               onChange={handleSelectFiles}
@@ -525,7 +573,7 @@ function HomePage({ onLogout, onNavigate }) {
           <div className="mt-8 flex items-center justify-between gap-4">
             <p className="text-sm font-semibold uppercase tracking-[0.42em] text-[#f0c4ca]">LIBRARY</p>
             <p className="text-sm text-[#e7ccd0]">
-              {isPersisting ? 'กำลังบันทึกไฟล์ลงคลัง...' : 'ไฟล์จะยังอยู่ใน browser เครื่องนี้แม้ออกจากระบบ'}
+              {isPersisting ? 'กำลัง sync ไฟล์กับ server...' : `API: ${API_URL}`}
             </p>
           </div>
 
@@ -539,7 +587,7 @@ function HomePage({ onLogout, onNavigate }) {
             {!isLibraryReady ? (
               <div className="rounded-[2rem] border border-white/10 bg-white/5 px-6 py-8 text-center">
                 <p className="text-[0.75rem] font-semibold uppercase tracking-[0.5em] text-[#f0c4ca]">LOADING LIBRARY</p>
-                <p className="mt-4 text-xl font-black text-white">กำลังเรียกไฟล์จากคลังในเครื่อง</p>
+                <p className="mt-4 text-xl font-black text-white">กำลังเรียกไฟล์จาก API</p>
               </div>
             ) : assets.length ? (
               assets.map((asset) => (
@@ -594,13 +642,12 @@ function LoginPage({ errorMessage, onEdit, onLogin, onNavigate }) {
           <h1 className="mt-6 text-[clamp(3.2rem,6.7vw,7.1rem)] font-black leading-[0.9] tracking-tight text-white">
             เข้าสู่ระบบเพื่อเปิด
             <br />
-            media vault 
+            media vault
           </h1>
 
           <p className="mt-7 max-w-4xl text-lg leading-[1.7] text-[#e7ccd0] sm:text-2xl">
-         
+            ล็อกอินเพื่อใช้งานหน้าจอ upload ที่เชื่อมต่อกับ API จริงสำหรับเก็บและแชร์ไฟล์.
           </p>
-
         </div>
 
         <form
